@@ -32,17 +32,20 @@ jobs:
           run="$RUNNER_TEMP/run.json"
           sha=$(jq -er '.display_title | capture("^Tests (?<sha>[0-9a-f]{40})$").sha' "$run")
           url=$(jq -er .html_url "$run")
-          endpoint="repos/ppap-agent/ppap/commits/$sha/statuses"
-          # A delayed cancellation must not overwrite a newer run for the same commit.
-          previous=$(gh api "$endpoint" --jq '[.[] | select(.context == "CI Gate")][0].target_url // ""')
-          id=$(jq -r .id "$run")
-          if [[ "$previous" =~ /actions/runs/([0-9]+) ]] && (( BASH_REMATCH[1] > id )); then exit 0; fi
           case "$(jq -r '.conclusion // "pending"' "$run")" in
             success) state=success ;;
             failure) state=failure ;;
             pending) state=pending ;;
             *) state=error ;;
           esac
+          # GitHub can emit in_progress again as downstream jobs start.
+          # Ignore duplicates and late cancellations of superseded runs.
+          previous=$(gh api "repos/ppap-agent/ppap/commits/$sha/statuses" \
+            --jq '[.[] | select(.context == "CI Gate")][0] | [.state, .target_url] | @tsv')
+          read -r last_state last_url <<< "$previous"
+          if [[ "$last_url" == "$url" && "$last_state" == "$state" ]]; then exit 0; fi
+          id=$(jq -r .id "$run")
+          if [[ "$last_url" =~ /actions/runs/([0-9]+) ]] && (( BASH_REMATCH[1] > id )); then exit 0; fi
           gh api --method POST "repos/ppap-agent/ppap/statuses/$sha" \
             -f context='CI Gate' -f state="$state" -f target_url="$url" \
             -f "description=PPAP tests: $state" --jq '[.state,.target_url]'

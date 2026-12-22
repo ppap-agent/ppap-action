@@ -1,5 +1,6 @@
 """GitHub-hosted jobs use ephemeral workspaces and explicit capability checks."""
 
+import json
 import os
 import subprocess
 from pathlib import Path
@@ -60,3 +61,40 @@ def test_live_workflow_retains_execution_failure_and_separates_round_evidence(tm
     arguments = observed.read_text().splitlines()
     assert "--require-complete" in arguments
     assert [arguments[index + 1] for index, argument in enumerate(arguments) if argument == "--results"] == paths
+
+
+@pytest.mark.parametrize(
+    ("conclusion", "previous", "expected"),
+    [
+        (None, "", "pending"),
+        (None, "pending\t/actions/runs/42", None),
+        ("success", "pending\t/actions/runs/42", "success"),
+        ("failure", "pending\t/actions/runs/42", "failure"),
+        ("cancelled", "pending\t/actions/runs/42", "error"),
+        ("cancelled", "success\t/actions/runs/43", None),
+    ],
+)
+def test_status_updates_follow_the_current_run(tmp_path, conclusion, previous, expected):
+    workflow = yaml.safe_load((ROOT / ".github/workflows/status.yml").read_text())
+    publish = workflow["jobs"]["publish"]["steps"][-1]["run"]
+    sha = "a" * 40
+    run = {"id": 42, "html_url": "/actions/runs/42", "display_title": f"Tests {sha}", "conclusion": conclusion}
+    (tmp_path / "run.json").write_text(json.dumps(run))
+    gh = tmp_path / "gh"
+    gh.write_text("""#!/bin/sh
+case "$*" in
+  *commits/*/statuses*) printf '%s\\n' "$PREVIOUS" ;;
+  *POST*) printf '%s\\n' "$@" >> sent ;;
+  *) exit 1 ;;
+esac
+""")
+    gh.chmod(0o755)
+    env = {"PATH": str(tmp_path) + os.pathsep + os.environ["PATH"], "RUNNER_TEMP": str(tmp_path), "PREVIOUS": previous}
+    subprocess.run(["bash", "-c", publish], cwd=tmp_path, env=env, check=True)
+    sent = tmp_path / "sent"
+    if expected is None:
+        assert not sent.exists()
+    else:
+        fields = sent.read_text().splitlines()
+        assert f"repos/ppap-agent/ppap/statuses/{sha}" in fields
+        assert {"context=CI Gate", f"state={expected}", "target_url=/actions/runs/42"} <= set(fields)
