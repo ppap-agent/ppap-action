@@ -1,0 +1,710 @@
+name: Tests
+run-name: Tests ${{ inputs.head_sha }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: PPAP checkout SHA (merge commit for a PR)
+        type: string
+        required: true
+      head_sha:
+        description: PPAP commit for status and image tags
+        type: string
+        required: true
+      base_sha:
+        description: Prior push or PR base SHA
+        type: string
+      group:
+        description: Source event and ref
+        type: string
+        required: true
+
+concurrency:
+  group: tests-${{ inputs.group }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+# Toolchain authority is project metadata, not workflow literals:
+#   Python deps: uv.lock via `uv sync --locked` and `uv run --no-sync`
+#   Python interpreter: .python-version
+#   uv: pyproject.toml [tool.uv] required-version (setup-uv reads it)
+#   Node: .node-version
+#   pnpm: apps/web/package.json packageManager (Corepack)
+# Third-party/official actions are pinned to an immutable commit SHA with the
+# released tag in a trailing comment. Local composite actions use paths.
+
+jobs:
+  web:
+    name: Web
+    needs: repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ppap-agent/ppap
+          ref: ${{ inputs.source_sha }}
+          token: ${{ secrets.PPAP_GH_TOKEN }}
+          persist-credentials: false
+      - name: Use runner-local Corepack cache
+        working-directory: ${{ github.workspace }}
+        run: echo "COREPACK_HOME=$RUNNER_TEMP/corepack/${GITHUB_RUN_ID}/${GITHUB_JOB}" >> "$GITHUB_ENV"
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - name: Typecheck, test, lint, and production build
+        working-directory: ${{ github.workspace }}/apps/web
+        env:
+          COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+        run: |
+          set -euo pipefail
+          corepack enable
+          pnpm install --frozen-lockfile
+          pnpm typecheck
+          pnpm test
+          pnpm lint
+          pnpm build
+
+  design:
+    name: Design enforcement
+    needs: repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ppap-agent/ppap
+          ref: ${{ inputs.source_sha }}
+          token: ${{ secrets.PPAP_GH_TOKEN }}
+          persist-credentials: false
+      - name: Use runner-local Corepack cache
+        working-directory: ${{ github.workspace }}
+        run: echo "COREPACK_HOME=$RUNNER_TEMP/corepack/${GITHUB_RUN_ID}/${GITHUB_JOB}" >> "$GITHUB_ENV"
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      # apps/web/tokens/README.md: design.md is a current projection of tokens/, and authored styles use tokens.
+      - name: Design projection and token policy
+        working-directory: ${{ github.workspace }}/apps/web
+        env:
+          COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+        run: |
+          set -euo pipefail
+          corepack enable
+          pnpm install --frozen-lockfile
+          pnpm design:check
+          pnpm lint:css
+          pnpm lint
+
+  audit_types:
+    name: Audit Type System Gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ppap-agent/ppap
+          ref: ${{ inputs.source_sha }}
+          token: ${{ secrets.PPAP_GH_TOKEN }}
+          persist-credentials: false
+      - name: Install uv
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+        with:
+          working-directory: ${{ github.workspace }}
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - name: Check the registered language and reject invalid audit programs
+        run: uv run --locked python -m pytest -q tests/test_audit_types.py
+
+  repository:
+    name: Repository contract
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ppap-agent/ppap
+          ref: ${{ inputs.source_sha }}
+          token: ${{ secrets.PPAP_GH_TOKEN }}
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Restore PPAP commit range
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          HEAD_SHA: ${{ inputs.head_sha }}
+          BASE_SHA: ${{ inputs.base_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$SOURCE_SHA" && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ -z "$BASE_SHA" || "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          if [[ "$SOURCE_SHA" != "$HEAD_SHA" ]]; then
+            [[ "$(git rev-parse HEAD^1)" == "$BASE_SHA" && "$(git rev-parse HEAD^2)" == "$HEAD_SHA" ]]
+          fi
+          jq -n --arg before "$BASE_SHA" --arg after "$HEAD_SHA" '{before:$before,after:$after}' > "$RUNNER_TEMP/range.json"
+      - name: Protect independent human corpus truth
+        run: python3 scripts/check_oracle_changes.py --event "$RUNNER_TEMP/range.json"
+      - name: Keep old migrations, protected assets and secrets as they are
+        run: python3 scripts/check_protected_changes.py --event "$RUNNER_TEMP/range.json"
+      - name: Get the workflow contracts at the running revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: .workflow-source
+          persist-credentials: false
+      - run: mv .workflow-source "$RUNNER_TEMP/ppap-action"
+      - name: Use runner-local Corepack cache
+        working-directory: ${{ github.workspace }}
+        run: echo "COREPACK_HOME=$RUNNER_TEMP/corepack/${GITHUB_RUN_ID}/${GITHUB_JOB}" >> "$GITHUB_ENV"
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - name: Install uv
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+        with:
+          working-directory: ${{ github.workspace }}
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - name: Assert Docker
+        working-directory: ${{ github.workspace }}
+        run: bash scripts/ci_assert_docker.sh
+      - name: Repository, config, and tooling contracts
+        working-directory: ${{ github.workspace }}
+        env:
+          COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+        run: |
+          set -euo pipefail
+          uv sync --locked
+          corepack enable
+          # Corepack reads packageManager from the current directory, not from pnpm --dir.
+          (
+            cd apps/web
+            pnpm install --frozen-lockfile
+          )
+          git show --format= --check HEAD -- . ':!assets' ':!tests/corpus/fixtures'
+          python3 -m unittest discover -s .agents/skills/audit-context/clause-check/tests -v
+          uv run --no-sync ruff check packages apps/api apps/worker tests scripts
+          if ! uv run --no-sync ruff format --check packages apps/api apps/worker tests scripts; then
+            uv run --no-sync ruff format --diff packages apps/api apps/worker tests scripts
+            exit 1
+          fi
+          uv run --no-sync mypy --no-incremental
+          uv run --no-sync python -m scripts.compile_preset_rules --check
+          (
+            cd apps/web
+            pnpm api-types
+          )
+          git diff --exit-code -- apps/web/src/generated/openapi.ts
+          # Exercise real plugin entries with a simulated host; tenant/mobile acceptance remains separate.
+          (
+            cd apps/meego-plugin
+            corepack yarn@1.22.22 install --frozen-lockfile --ignore-scripts
+            npx --yes -p typescript@5.6.3 tsc -p tsconfig.json --noEmit
+            node --experimental-strip-types --test tests/*.test.mjs
+            uv run --locked --group e2e pytest -q tests/host_ui.py
+          )
+          # Exercise the same JavaScript entrypoint as the Deep image.
+          (
+            cd deploy/deep
+            npm ci --ignore-scripts
+            npx tsc -p tsconfig.json
+            node build-runner.mjs
+            node dist/pi-runner.mjs --version
+            node --test pi-runner.test.mjs
+          )
+          docker buildx bake --check
+          node scripts/verify-container-graph.mjs
+          curl -fsSL -o /tmp/actionlint.tar.gz https://github.com/rhysd/actionlint/releases/download/v1.7.7/actionlint_1.7.7_linux_amd64.tar.gz
+          echo "023070a287cd8cccd71515fedc843f1985bf96c436b7effaecce67290e7e0757  /tmp/actionlint.tar.gz" | sha256sum -c
+          tar -xzf /tmp/actionlint.tar.gz -C /tmp actionlint
+          /tmp/actionlint -color
+          /tmp/actionlint -color "$RUNNER_TEMP"/ppap-action/.github/workflows/*.yml
+          uv run --no-sync python -m pytest "$RUNNER_TEMP/ppap-action/test_workflows.py"
+          python3 -m scripts.ci_shards plan
+          # Pure Audit's benchmark tooling is outside the merge gate, like its module (scripts/ci_shards.py).
+          uv run --no-sync python -m pytest tests/repository --ignore-glob='tests/repository/test_pure_audit_*.py'
+
+  # Each shard discovers targets from the checked-out tree. Individual modules
+  # keep their own pytest process; distribution runs retain isolated wheel venvs.
+  distribution_closure:
+    name: Distribution closure / shard ${{ matrix.shard }}
+    needs: repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ppap-agent/ppap
+          ref: ${{ inputs.source_sha }}
+          token: ${{ secrets.PPAP_GH_TOKEN }}
+          persist-credentials: false
+      - name: Assert Docker
+        working-directory: ${{ github.workspace }}
+        run: bash scripts/ci_assert_docker.sh
+      - name: Install uv
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+        with:
+          working-directory: ${{ github.workspace }}
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - name: Build, install and test isolated distributions
+        working-directory: ${{ github.workspace }}
+        run: python3 -m scripts.ci_shards distributions --shard "${{ matrix.shard }}"
+
+  python_modules:
+    name: Python modules / shard ${{ matrix.shard }}
+    needs: repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ppap-agent/ppap
+          ref: ${{ inputs.source_sha }}
+          token: ${{ secrets.PPAP_GH_TOKEN }}
+          persist-credentials: false
+      - name: Assert Docker
+        working-directory: ${{ github.workspace }}
+        run: bash scripts/ci_assert_docker.sh
+      - name: Install uv
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+        with:
+          working-directory: ${{ github.workspace }}
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - name: Canonical install
+        working-directory: ${{ github.workspace }}
+        run: uv sync --locked --group e2e
+      - name: Run complete Python owner tests
+        working-directory: ${{ github.workspace }}
+        run: python3 -m scripts.ci_shards modules --shard "${{ matrix.shard }}"
+
+  schema:
+    name: Schema
+    needs: repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      COMPOSE_PROJECT_NAME: ppap-ci-schema-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ppap-agent/ppap
+          ref: ${{ inputs.source_sha }}
+          token: ${{ secrets.PPAP_GH_TOKEN }}
+          persist-credentials: false
+      - name: Assert Docker
+        working-directory: ${{ github.workspace }}
+        run: bash scripts/ci_assert_docker.sh
+      - name: Install uv
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+        with:
+          working-directory: ${{ github.workspace }}
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - name: Schema PostgreSQL contracts
+        working-directory: ${{ github.workspace }}
+        env:
+          PPAP_TEST_POSTGRES_PORT: "0"
+        run: |
+          set -euo pipefail
+          uv sync --locked --group e2e
+          docker compose -p "$COMPOSE_PROJECT_NAME" -f deploy/isolated-dev/compose.yaml \
+            up -d postgres --wait --wait-timeout 120
+          binding=$(docker compose -p "$COMPOSE_PROJECT_NAME" -f deploy/isolated-dev/compose.yaml port postgres 5432)
+          export PGPORT="${binding##*:}"
+          docker compose -p "$COMPOSE_PROJECT_NAME" -f deploy/isolated-dev/compose.yaml \
+            run --rm init-db
+          # Each test creates its own database, so files can share a pool.
+          uv run --no-sync pytest tests/schema -n 4 --dist=loadfile
+          docker compose -p "$COMPOSE_PROJECT_NAME" -f deploy/isolated-dev/compose.yaml \
+            down -v --remove-orphans
+      - name: Dump Compose diagnostics
+        working-directory: ${{ github.workspace }}
+        if: failure()
+        run: |
+          echo "=== ${COMPOSE_PROJECT_NAME} ps ==="
+          docker compose -p "$COMPOSE_PROJECT_NAME" -f deploy/isolated-dev/compose.yaml ps -a || true
+          echo "=== ${COMPOSE_PROJECT_NAME} logs ==="
+          docker compose -p "$COMPOSE_PROJECT_NAME" -f deploy/isolated-dev/compose.yaml \
+            logs --no-color --timestamps postgres init-db || true
+      - name: Clean Compose stack
+        working-directory: ${{ github.workspace }}
+        if: always()
+        run: |
+          docker compose -p "$COMPOSE_PROJECT_NAME" -f deploy/isolated-dev/compose.yaml \
+            down -v --remove-orphans || true
+
+  corpus:
+    name: Corpus / ${{ matrix.name }}
+    # Only spend on external LLM/OCR after every no-provider group succeeds.
+    # Keep the paid-capable groups parallel; CI Gate still requires both.
+    needs:
+      - repository
+      - web
+      - python_modules
+      - distribution_closure
+      - schema
+      - integration
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      PPAP_MODEL_TEXT_REASONING_EFFORT: low
+      # As deployed: the OCR model reads with reasoning off (deploy/tke/current.yaml); recordings were made so.
+      PPAP_MODEL_VISION_REASONING_EFFORT: none
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Excel
+            mode: pytest
+            timeout: 1800
+            args: tests/corpus/test_cases.py tests/corpus/regressions --ftype excel -q
+          # One xdist pool for all PDF corpus items; per-worker extraction caches are isolated.
+          - name: PDF
+            mode: pytest
+            timeout: 2400
+            sync_group: --group e2e
+            args: tests/corpus/test_cases.py tests/corpus/regressions --ftype pdf -q -n 2 --dist=load --max-worker-restart=0
+          - name: PSW
+            mode: psw
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ppap-agent/ppap
+          ref: ${{ inputs.source_sha }}
+          token: ${{ secrets.PPAP_GH_TOKEN }}
+          persist-credentials: false
+      - name: Install uv
+        if: ${{ matrix.mode == 'pytest' }}
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+        with:
+          working-directory: ${{ github.workspace }}
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - name: Canonical install
+        working-directory: ${{ github.workspace }}
+        if: ${{ matrix.mode == 'pytest' }}
+        # xdist is pinned in e2e; browser binaries are not installed here.
+        run: uv sync --locked ${{ matrix.sync_group }}
+      - name: Install shared Excel converter
+        if: ${{ matrix.mode == 'pytest' }}
+        uses: ./.github/actions/excel-converter
+      - name: Run in-repo corpus pytest
+        working-directory: ${{ github.workspace }}
+        if: ${{ matrix.mode == 'pytest' }}
+        env:
+          PPAP_MODEL_TEXT_API_KEY: ${{ secrets.CI_LLM_API_KEY }}
+          PPAP_MODEL_TEXT_BASE_URL: ${{ secrets.CI_LLM_BASE_URL }}
+          PPAP_MODEL_TEXT_MODEL: ${{ secrets.CI_LLM_MODEL }}
+          PPAP_MODEL_VISION_API_KEY: ${{ secrets.PPAP_MODEL_VISION_API_KEY }}
+          PPAP_MODEL_VISION_BASE_URL: ${{ secrets.PPAP_MODEL_VISION_BASE_URL }}
+          PPAP_MODEL_VISION_MODEL: ${{ secrets.PPAP_MODEL_VISION_MODEL }}
+          PPAP_CORPUS_REPORT_DIR: ci-report/rules
+          PPAP_CORPUS_REPLAY_OUT: ci-report/replay
+        # The longest PDF case reads for about four minutes, and dumping a busy worker's stack can end the worker:
+        # dump only what has stopped for far longer than any case takes.
+        run: |
+          python3 -m scripts.ci_heartbeat --timeout ${{ matrix.timeout }} -- \
+            uv run --no-sync pytest ${{ matrix.args }} --durations=25 -vv -o faulthandler_timeout=600 --junitxml=ci-report/junit.xml
+      - name: Report oracle coverage and outcomes
+        working-directory: ${{ github.workspace }}
+        if: ${{ always() && matrix.mode == 'pytest' }}
+        run: uv run --no-sync python -m scripts.corpus_report --results ci-report/rules --output ci-report/corpus-report.md
+      - name: Assert Docker
+        working-directory: ${{ github.workspace }}
+        if: ${{ matrix.mode == 'psw' }}
+        run: bash scripts/ci_assert_docker.sh
+      - name: Run PSW corpus in purpose-built test image
+        working-directory: ${{ github.workspace }}
+        if: ${{ matrix.mode == 'psw' }}
+        env:
+          PPAP_BUILD_SHA: ${{ inputs.head_sha }}
+          PPAP_MODEL_TEXT_API_KEY: ${{ secrets.CI_LLM_API_KEY }}
+          PPAP_MODEL_TEXT_BASE_URL: ${{ secrets.CI_LLM_BASE_URL }}
+          PPAP_MODEL_TEXT_MODEL: ${{ secrets.CI_LLM_MODEL }}
+          PPAP_MODEL_VISION_API_KEY: ${{ secrets.PPAP_MODEL_VISION_API_KEY }}
+          PPAP_MODEL_VISION_BASE_URL: ${{ secrets.PPAP_MODEL_VISION_BASE_URL }}
+          PPAP_MODEL_VISION_MODEL: ${{ secrets.PPAP_MODEL_VISION_MODEL }}
+        run: |
+          set -euo pipefail
+          docker buildx bake app
+          docker build \
+            --build-arg PPAP_APP_IMAGE="ppap-app:${PPAP_BUILD_SHA}" \
+            --build-context psw-tests=tests \
+            --build-context psw-assets="assets/li/samples/模拟测试文件V2-01/16-零件提交保证书" \
+            -f tests/corpus/Dockerfile.psw \
+            -t "ppap-psw-test:${PPAP_BUILD_SHA}" \
+            .
+          mkdir -p ci-report assets/corpus/replay
+          python3 -m scripts.ci_heartbeat --timeout 1800 -- docker run --rm \
+            -v "$PWD/ci-report:/ci-report" \
+            -v "$PWD/assets/corpus/replay:/app/assets/corpus/replay:ro" \
+            -e PPAP_CORPUS_REPLAY_OUT=/ci-report/replay \
+            -e PPAP_MODEL_TEXT_API_KEY \
+            -e PPAP_MODEL_TEXT_BASE_URL \
+            -e PPAP_MODEL_TEXT_MODEL \
+            -e PPAP_MODEL_TEXT_REASONING_EFFORT \
+            -e PPAP_MODEL_VISION_API_KEY \
+            -e PPAP_MODEL_VISION_BASE_URL \
+            -e PPAP_MODEL_VISION_MODEL \
+            -e PPAP_MODEL_VISION_REASONING_EFFORT \
+            "ppap-psw-test:${PPAP_BUILD_SHA}" \
+            pytest tests/corpus/psw -vv --durations=25 -o faulthandler_timeout=120 --junitxml=/ci-report/junit.xml
+
+      - name: Upload corpus failure evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: corpus-${{ matrix.name }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ github.workspace }}/ci-report/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  integration_contracts:
+    name: Product contracts
+    # Only spend on external LLM/OCR after every no-provider group succeeds.
+    # Keep the paid-capable groups parallel; CI Gate still requires both.
+    needs:
+      - repository
+      - web
+      - python_modules
+      - distribution_closure
+      - schema
+      - integration
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      PPAP_MODEL_TEXT_REASONING_EFFORT: low
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ppap-agent/ppap
+          ref: ${{ inputs.source_sha }}
+          token: ${{ secrets.PPAP_GH_TOKEN }}
+          persist-credentials: false
+      - name: Assert Docker
+        working-directory: ${{ github.workspace }}
+        run: bash scripts/ci_assert_docker.sh
+      - name: Install uv
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+        with:
+          working-directory: ${{ github.workspace }}
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - name: Use runner-local Corepack cache
+        working-directory: ${{ github.workspace }}
+        run: echo "COREPACK_HOME=$RUNNER_TEMP/corepack/${GITHUB_RUN_ID}/${GITHUB_JOB}" >> "$GITHUB_ENV"
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - name: Install frontend dependencies for feedback E2E
+        working-directory: ${{ github.workspace }}/apps/web
+        env:
+          COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+        run: |
+          corepack enable
+          pnpm install --frozen-lockfile
+      - name: Install Python deps and browser
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          uv sync --locked --group e2e
+          uv run --no-sync python -m playwright install chromium
+      - name: Install shared Excel converter for product contracts
+        uses: ./.github/actions/excel-converter
+      - name: Cross-owner product contracts
+        working-directory: ${{ github.workspace }}
+        env:
+          PPAP_MODEL_TEXT_API_KEY: ${{ secrets.CI_LLM_API_KEY }}
+          PPAP_MODEL_TEXT_BASE_URL: ${{ secrets.CI_LLM_BASE_URL }}
+          PPAP_MODEL_TEXT_MODEL: ${{ secrets.CI_LLM_MODEL }}
+          PPAP_MODEL_VISION_API_KEY: ${{ secrets.PPAP_MODEL_VISION_API_KEY }}
+          PPAP_MODEL_VISION_BASE_URL: ${{ secrets.PPAP_MODEL_VISION_BASE_URL }}
+          PPAP_MODEL_VISION_MODEL: ${{ secrets.PPAP_MODEL_VISION_MODEL }}
+        run: python3 -m scripts.ci_shards integration
+      - name: Upload contract failure evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: integration-contracts-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ github.workspace }}/ci-report/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  integration:
+    name: Product integration
+    needs: repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 80
+    env:
+      PPAP_BUILD_SHA: ${{ inputs.head_sha }}
+      PPAP_MODEL_TEXT_REASONING_EFFORT: low
+      PPAP_COMPOSE_PROD: ppap-ci-prod-${{ github.run_id }}-${{ github.run_attempt }}
+      PPAP_COMPOSE_E2E: ppap-ci-e2e-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ppap-agent/ppap
+          ref: ${{ inputs.source_sha }}
+          token: ${{ secrets.PPAP_GH_TOKEN }}
+          persist-credentials: false
+      - name: Assert Docker
+        working-directory: ${{ github.workspace }}
+        run: bash scripts/ci_assert_docker.sh
+      - name: Install uv
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+        with:
+          working-directory: ${{ github.workspace }}
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - name: Install Python deps and browser
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          uv sync --locked --group e2e
+          uv run --no-sync python -m playwright install chromium
+      - name: Set up image builder
+        id: image_builder
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          use: false
+      - name: Bake canonical application and Core runtime images
+        working-directory: ${{ github.workspace }}
+        env:
+          IMAGE_BUILDER: ${{ steps.image_builder.outputs.name }}
+        run: |
+          set -euo pipefail
+          docker buildx bake release --builder "$IMAGE_BUILDER" --load
+          docker image inspect \
+            "ppap-app:${PPAP_BUILD_SHA}" \
+            "ppap-web:${PPAP_BUILD_SHA}" \
+            "ppap-deep:${PPAP_BUILD_SHA}" \
+            >/dev/null
+      - name: Production runtime and backup
+        working-directory: ${{ github.workspace }}
+        env:
+          COMPOSE_PROJECT_NAME: ${{ env.PPAP_COMPOSE_PROD }}
+        run: |
+          set -euo pipefail
+          bash scripts/run-compose-tests.sh tests/integration/runtime \
+            -p "$COMPOSE_PROJECT_NAME" -f deploy/compose.yaml --env-file deploy/compose.env.example
+          docker compose -p "$COMPOSE_PROJECT_NAME" -f deploy/compose.yaml --env-file deploy/compose.env.example \
+            down -v --remove-orphans
+      - name: Isolated-dev browser E2E
+        working-directory: ${{ github.workspace }}
+        env:
+          COMPOSE_PROJECT_NAME: ${{ env.PPAP_COMPOSE_E2E }}
+        run: |
+          set -euo pipefail
+          # The always() cleanup step owns teardown. No duplicate Compose down
+          # may obscure a successful browser test result.
+          bash scripts/run-compose-tests.sh tests/e2e \
+            -p "$COMPOSE_PROJECT_NAME" -f deploy/isolated-dev/compose.yaml -f deploy/isolated-dev/deep-live.yaml
+      - name: Dump Compose diagnostics
+        working-directory: ${{ github.workspace }}
+        if: failure()
+        run: |
+          dump() {
+            local project="$1"
+            local file="$2"
+            shift 2
+            echo "=== ${project} ps ==="
+            docker compose -p "$project" -f "$file" "$@" ps -a || true
+            echo "=== ${project} logs ==="
+            docker compose -p "$project" -f "$file" "$@" logs --no-color --timestamps || true
+          }
+          dump "$PPAP_COMPOSE_PROD" deploy/compose.yaml --env-file deploy/compose.env.example
+          dump "$PPAP_COMPOSE_E2E" deploy/isolated-dev/compose.yaml -f deploy/isolated-dev/deep-live.yaml
+      - name: Clean Compose stacks
+        working-directory: ${{ github.workspace }}
+        if: always()
+        run: |
+          # Attempt every stack even after one cleanup error. Never mask failure.
+          set +e
+          failed=0
+          docker compose -p "$PPAP_COMPOSE_PROD" -f deploy/compose.yaml --env-file deploy/compose.env.example \
+            down -v --remove-orphans || failed=1
+          docker compose -p "$PPAP_COMPOSE_E2E" -f deploy/isolated-dev/compose.yaml -f deploy/isolated-dev/deep-live.yaml \
+            down -v --remove-orphans || failed=1
+          exit "$failed"
+
+      - name: Upload integration failure evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: integration-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ github.workspace }}/ci-report/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  ci_gate:
+    name: CI Gate
+    if: ${{ !cancelled() }}
+    needs:
+      - web
+      - design
+      - repository
+      - audit_types
+      - python_modules
+      - distribution_closure
+      - schema
+      - corpus
+      - integration_contracts
+      - integration
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require merge contract jobs to succeed
+        env:
+          WEB_RESULT: ${{ needs.web.result }}
+          DESIGN_RESULT: ${{ needs.design.result }}
+          AUDIT_TYPES_RESULT: ${{ needs.audit_types.result }}
+          REPOSITORY_RESULT: ${{ needs.repository.result }}
+          PYTHON_MODULES_RESULT: ${{ needs.python_modules.result }}
+          DISTRIBUTION_CLOSURE_RESULT: ${{ needs.distribution_closure.result }}
+          SCHEMA_RESULT: ${{ needs.schema.result }}
+          CORPUS_RESULT: ${{ needs.corpus.result }}
+          INTEGRATION_CONTRACTS_RESULT: ${{ needs.integration_contracts.result }}
+          INTEGRATION_RESULT: ${{ needs.integration.result }}
+        run: |
+          set -euo pipefail
+          failed=0
+          for result in \
+            "$WEB_RESULT" \
+            "$DESIGN_RESULT" \
+            "$AUDIT_TYPES_RESULT" \
+            "$REPOSITORY_RESULT" \
+            "$PYTHON_MODULES_RESULT" \
+            "$DISTRIBUTION_CLOSURE_RESULT" \
+            "$SCHEMA_RESULT" \
+            "$CORPUS_RESULT" \
+            "$INTEGRATION_CONTRACTS_RESULT" \
+            "$INTEGRATION_RESULT"
+          do
+            if [ "$result" != "success" ]; then
+              failed=1
+            fi
+          done
+          if [ "$failed" -ne 0 ]; then
+            printf 'required results: web=%s design=%s audit_types=%s repository=%s python_modules=%s distribution_closure=%s schema=%s corpus=%s integration_contracts=%s integration=%s\n' \
+              "$WEB_RESULT" "$DESIGN_RESULT" "$AUDIT_TYPES_RESULT" "$REPOSITORY_RESULT" "$PYTHON_MODULES_RESULT" "$DISTRIBUTION_CLOSURE_RESULT" "$SCHEMA_RESULT" "$CORPUS_RESULT" "$INTEGRATION_CONTRACTS_RESULT" "$INTEGRATION_RESULT"
+            exit 1
+          fi

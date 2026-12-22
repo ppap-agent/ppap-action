@@ -1,0 +1,48 @@
+name: Publish PPAP status
+
+# A separate run survives cancellation of Tests, including cancellation while queued.
+on:
+  workflow_run:
+    workflows: [Tests]
+    branches: [main]
+    types: [in_progress, completed]
+
+permissions:
+  actions: read
+
+concurrency:
+  group: status-${{ github.event.workflow_run.display_title }}
+
+jobs:
+  publish:
+    if: github.event.workflow_run.event == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Read current attempt and conclusion
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" > "$RUNNER_TEMP/run.json"
+      - name: Set CI Gate on the source commit
+        env:
+          GH_TOKEN: ${{ secrets.PPAP_GH_TOKEN }}
+        run: |
+          set -euo pipefail
+          run="$RUNNER_TEMP/run.json"
+          sha=$(jq -er '.display_title | capture("^Tests (?<sha>[0-9a-f]{40})$").sha' "$run")
+          url=$(jq -er .html_url "$run")
+          endpoint="repos/ppap-agent/ppap/commits/$sha/statuses"
+          # A delayed cancellation must not overwrite a newer run for the same commit.
+          previous=$(gh api "$endpoint" --jq '[.[] | select(.context == "CI Gate")][0].target_url // ""')
+          id=$(jq -r .id "$run")
+          if [[ "$previous" =~ /actions/runs/([0-9]+) ]] && (( BASH_REMATCH[1] > id )); then exit 0; fi
+          case "$(jq -r '.conclusion // "pending"' "$run")" in
+            success) state=success ;;
+            failure) state=failure ;;
+            pending) state=pending ;;
+            *) state=error ;;
+          esac
+          gh api --method POST "repos/ppap-agent/ppap/statuses/$sha" \
+            -f context='CI Gate' -f state="$state" -f target_url="$url" \
+            -f "description=PPAP tests: $state" --jq '[.state,.target_url]'
