@@ -35,7 +35,7 @@ def test_the_gate_requires_every_job():
     assert set(jobs["ci_gate"]["needs"]) == set(jobs) - {"ci_gate"}
     (step,) = jobs["ci_gate"]["steps"]
     for result in ("success", "failure", "cancelled", "skipped"):
-        needs = {name: {"result": "success"} for name in jobs["ci_gate"]["needs"]} | {"schema": {"result": result}}
+        needs = {name: {"result": "success"} for name in jobs["ci_gate"]["needs"]} | {"database": {"result": result}}
         run = subprocess.run(["bash", "-e", "-c", step["run"]], env={**os.environ, "RESULTS": json.dumps(needs)}, capture_output=True, text=True)
         assert (run.returncode == 0) == (result == "success"), run.stdout
 
