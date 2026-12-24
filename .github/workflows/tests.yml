@@ -240,7 +240,7 @@ jobs:
           docker compose -p "$COMPOSE_PROJECT_NAME" -f deploy/isolated-dev/compose.yaml \
             run --rm init-db
           # Each test creates its own database, so files can share a pool.
-          uv run --no-sync pytest tests/schema -n 4 --dist=worksteal --durations=10
+          uv run --no-sync pytest tests/schema -n 4 --dist=worksteal --max-worker-restart=0 --durations=10
           docker compose -p "$COMPOSE_PROJECT_NAME" -f deploy/isolated-dev/compose.yaml \
             down -v --remove-orphans
       - name: Dump Compose diagnostics
@@ -486,7 +486,7 @@ jobs:
             -e PPAP_MODEL_VISION_MODEL \
             -e PPAP_MODEL_VISION_REASONING_EFFORT \
             "ppap-psw-test:${PPAP_BUILD_SHA}" \
-            pytest tests/corpus/psw -vv --durations=25 -o faulthandler_timeout=120 --junitxml=/ci-report/psw.xml
+            pytest tests/corpus/psw -vv --durations=25 -o faulthandler_timeout=600 --junitxml=/ci-report/psw.xml
       - name: Dump Compose diagnostics
         working-directory: ${{ github.workspace }}
         if: failure()
