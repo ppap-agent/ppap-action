@@ -71,6 +71,8 @@ def test_live_workflow_retains_execution_failure_and_separates_round_evidence(tm
         ("success", "pending\t/actions/runs/42", "success"),
         ("failure", "pending\t/actions/runs/42", "failure"),
         ("cancelled", "pending\t/actions/runs/42", "error"),
+        ("success", "failure\t/actions/runs/43", None),
+        ("failure", "pending\t/actions/runs/43", None),
         ("cancelled", "success\t/actions/runs/43", None),
     ],
 )

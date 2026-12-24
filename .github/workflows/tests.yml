@@ -16,13 +16,9 @@ on:
         description: Prior push or PR base SHA
         type: string
       group:
-        description: Source event and ref
+        description: Source event and ref supplied by Dispatch PPAP tests (metadata only)
         type: string
-        required: true
-
-concurrency:
-  group: tests-${{ inputs.group }}
-  cancel-in-progress: true
+        required: false
 
 permissions:
   contents: read

@@ -39,7 +39,7 @@ jobs:
             *) state=error ;;
           esac
           # GitHub can emit in_progress again as downstream jobs start.
-          # Ignore duplicates and late cancellations of superseded runs.
+          # A previous run of the same commit can finish after the newest run.
           previous=$(gh api "repos/ppap-agent/ppap/commits/$sha/statuses" \
             --jq '[.[] | select(.context == "CI Gate")][0] | [.state, .target_url] | @tsv')
           read -r last_state last_url <<< "$previous"
