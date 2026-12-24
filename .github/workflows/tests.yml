@@ -119,26 +119,18 @@ jobs:
           git show --format= --check HEAD -- . ':!assets' ':!tests/corpus/fixtures'
           python3 -m unittest discover -s .agents/skills/audit-context/clause-check/tests -v
           uv run --no-sync python -m scripts.compile_preset_rules --check
-      - name: Web types, unused code, tests and production build
+      # Generates the tokens, then checks design.md, types, style, unused code and tests together.
+      - name: Web checks
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        working-directory: ${{ github.workspace }}/apps/web
+        run: pnpm check
+      - name: Web production build and generated API types
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         working-directory: ${{ github.workspace }}/apps/web
         run: |
           set -euo pipefail
-          pnpm typecheck
-          pnpm unused
-          pnpm test
           pnpm build
-          pnpm api-types
-          git diff --exit-code -- src/generated/openapi.ts
-      # apps/web/tokens/README.md: design.md is a current projection of tokens/, and authored styles use tokens.
-      - name: Design projection, tokens and lint
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        working-directory: ${{ github.workspace }}/apps/web
-        run: |
-          set -euo pipefail
-          pnpm design:check
-          pnpm lint:css
-          pnpm lint
+          pnpm api-types:check
       # Exercise real plugin entries with a simulated host; tenant/mobile acceptance remains separate.
       - name: Feishu Project plugin
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
