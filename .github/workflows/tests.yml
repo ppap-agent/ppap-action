@@ -221,7 +221,12 @@ jobs:
         run: python3 -m scripts.ci_suites database
 
   corpus:
-    name: Corpus
+    name: Corpus / ${{ matrix.ftype }}
+    # The longest checks: each half keeps a runner's processors busy, so two runners halve the wait.
+    strategy:
+      fail-fast: false
+      matrix:
+        ftype: [excel, pdf]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
@@ -262,7 +267,7 @@ jobs:
         # dump only what has stopped for far longer than any case takes.
         run: |
           python3 -m scripts.ci_heartbeat --timeout 2400 -- \
-            uv run --no-sync pytest tests/corpus/test_cases.py tests/corpus/regressions \
+            uv run --no-sync pytest tests/corpus/test_cases.py tests/corpus/regressions --ftype ${{ matrix.ftype }} \
             -n 4 --dist=worksteal --max-worker-restart=0 --durations=25 -vv -o faulthandler_timeout=600 --junitxml=ci-report/junit.xml
       - name: Report oracle coverage and outcomes
         working-directory: ${{ github.workspace }}
@@ -272,7 +277,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: corpus-${{ github.run_id }}-${{ github.run_attempt }}
+          name: corpus-${{ matrix.ftype }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ github.workspace }}/ci-report/
           if-no-files-found: ignore
           retention-days: 7
