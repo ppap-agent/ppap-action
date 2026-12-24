@@ -8,8 +8,6 @@ from pathlib import Path
 import pytest
 import yaml
 
-from scripts.ci_shards import SHARDS
-
 ROOT = Path(__file__).resolve().parent
 
 
@@ -32,10 +30,14 @@ def test_hosted_jobs_use_native_checkout_without_shared_runner_paths():
                     assert "$RUNNER_TEMP/" in step["run"]
 
 
-def test_ci_matrices_run_every_shard():
-    jobs = yaml.load((ROOT / ".github/workflows/tests.yml").read_text(), Loader=yaml.BaseLoader)["jobs"]
-    for job in ("distribution_closure", "python_modules"):
-        assert jobs[job]["strategy"]["matrix"]["shard"] == [str(index) for index in range(SHARDS)], job
+def test_the_gate_requires_every_job():
+    jobs = yaml.safe_load((ROOT / ".github/workflows/tests.yml").read_text())["jobs"]
+    assert set(jobs["ci_gate"]["needs"]) == set(jobs) - {"ci_gate"}
+    (step,) = jobs["ci_gate"]["steps"]
+    for result in ("success", "failure", "cancelled", "skipped"):
+        needs = {name: {"result": "success"} for name in jobs["ci_gate"]["needs"]} | {"schema": {"result": result}}
+        run = subprocess.run(["bash", "-e", "-c", step["run"]], env={**os.environ, "RESULTS": json.dumps(needs)}, capture_output=True, text=True)
+        assert (run.returncode == 0) == (result == "success"), run.stdout
 
 
 @pytest.mark.parametrize("status", [0, 1, 124])
