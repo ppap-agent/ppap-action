@@ -16,7 +16,7 @@ on:
         description: Prior push or PR base SHA
         type: string
       group:
-        description: Source event and ref supplied by Dispatch PPAP tests (metadata only)
+        description: Source event and ref supplied by Dispatch PPAP tests
         type: string
         required: false
 
@@ -32,9 +32,42 @@ permissions:
 # Third-party/official actions are pinned to an immutable commit SHA with the
 # released tag in a trailing comment. Local composite actions use paths.
 
-# Jobs start together: a run takes as long as its slowest job, and one failure hides no other result.
 jobs:
+  plan:
+    name: Plan ${{ inputs.source_sha }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      scope: ${{ steps.plan.outputs.scope }}
+      required: ${{ steps.plan.outputs.required }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ppap-agent/ppap
+          ref: ${{ inputs.source_sha }}
+          token: ${{ secrets.PPAP_GH_TOKEN }}
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: .workflow-source
+          persist-credentials: false
+      - id: plan
+        name: Validate the revision and select tests
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          HEAD_SHA: ${{ inputs.head_sha }}
+          BASE_SHA: ${{ inputs.base_sha }}
+          DISPATCH_GROUP: ${{ inputs.group }}
+          PPAP_TOKEN: ${{ secrets.PPAP_GH_TOKEN }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 -I .workflow-source/plan.py
+
   repository:
+    needs: plan
     name: Repository and web
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -48,19 +81,12 @@ jobs:
           token: ${{ secrets.PPAP_GH_TOKEN }}
           persist-credentials: false
           fetch-depth: 0
+      # Protection covers every event commit, even if the merge used a newer base.
       - name: Restore PPAP commit range
         env:
-          SOURCE_SHA: ${{ inputs.source_sha }}
           HEAD_SHA: ${{ inputs.head_sha }}
           BASE_SHA: ${{ inputs.base_sha }}
-        run: |
-          set -euo pipefail
-          [[ "$(git rev-parse HEAD)" == "$SOURCE_SHA" && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]
-          [[ -z "$BASE_SHA" || "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
-          if [[ "$SOURCE_SHA" != "$HEAD_SHA" ]]; then
-            [[ "$(git rev-parse HEAD^1)" == "$BASE_SHA" && "$(git rev-parse HEAD^2)" == "$HEAD_SHA" ]]
-          fi
-          jq -n --arg before "$BASE_SHA" --arg after "$HEAD_SHA" '{before:$before,after:$after}' > "$RUNNER_TEMP/range.json"
+        run: jq -n --arg before "$BASE_SHA" --arg after "$HEAD_SHA" '{before:$before,after:$after}' > "$RUNNER_TEMP/range.json"
       - name: Protect independent human corpus truth
         run: python3 scripts/check_oracle_changes.py --event "$RUNNER_TEMP/range.json"
       - name: Keep old migrations, protected assets and secrets as they are
@@ -87,11 +113,17 @@ jobs:
           cache-dependency-glob: uv.lock
       - name: Assert Docker
         run: bash scripts/ci_assert_docker.sh
-      - name: Install Python and web dependencies
+      - name: Install Python dependencies
         id: install
+        run: uv sync --locked --group e2e
+      - name: Verify the deployed configuration names
+        if: ${{ needs.plan.outputs.scope == 'release' }}
+        run: uv run --no-sync python -m pytest -q apps/api/tests/test_ops_config.py::test_every_injected_name_is_classified
+      - name: Install web dependencies
+        id: web
+        if: ${{ !cancelled() && (needs.plan.outputs.scope == 'web' || needs.plan.outputs.scope == 'full') }}
         run: |
           set -euo pipefail
-          uv sync --locked --group e2e
           corepack enable
           # Corepack reads packageManager from the current directory, not from pnpm --dir.
           cd apps/web
@@ -121,11 +153,11 @@ jobs:
           uv run --no-sync python -m scripts.compile_preset_rules --check
       # Generates the tokens, then checks design.md, types, style, unused code and tests together.
       - name: Web checks
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.web.outcome == 'success' }}
         working-directory: ${{ github.workspace }}/apps/web
         run: pnpm check
       - name: Web production build and generated API types
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.web.outcome == 'success' && steps.install.outcome == 'success' }}
         working-directory: ${{ github.workspace }}/apps/web
         run: |
           set -euo pipefail
@@ -133,7 +165,7 @@ jobs:
           pnpm api-types:check
       # Exercise real plugin entries with a simulated host; tenant/mobile acceptance remains separate.
       - name: Feishu Project plugin
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && (needs.plan.outputs.scope == 'web' || needs.plan.outputs.scope == 'full') }}
         working-directory: ${{ github.workspace }}/apps/meego-plugin
         run: |
           set -euo pipefail
@@ -143,7 +175,7 @@ jobs:
           uv run --no-sync pytest -q tests/host_ui.py
       # Exercise the same JavaScript entrypoint as the Deep image.
       - name: Deep runner
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        if: ${{ !cancelled() && needs.plan.outputs.scope == 'full' }}
         working-directory: ${{ github.workspace }}/deploy/deep
         run: |
           set -euo pipefail
@@ -163,7 +195,7 @@ jobs:
           tar -xzf /tmp/actionlint.tar.gz -C /tmp actionlint
           /tmp/actionlint -color
           /tmp/actionlint -color "$RUNNER_TEMP"/ppap-action/.github/workflows/*.yml
-          uv run --no-sync python -m pytest "$RUNNER_TEMP/ppap-action/test_workflows.py"
+          (cd "$RUNNER_TEMP/ppap-action" && "$GITHUB_WORKSPACE/.venv/bin/python" -m pytest)
       - name: Repository contracts
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: |
@@ -171,8 +203,47 @@ jobs:
           # Pure Audit's benchmark tooling is outside the merge gate, like its package (scripts/ci_suites.py).
           uv run --no-sync python -m pytest tests/repository --ignore-glob='tests/repository/test_pure_audit_*.py'
 
+  auditor_ts:
+    needs: plan
+    if: ${{ contains(fromJSON(needs.plan.outputs.required), 'auditor_ts') }}
+    name: Experimental auditor contracts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ppap-agent/ppap
+          ref: ${{ inputs.source_sha }}
+          token: ${{ secrets.PPAP_GH_TOKEN }}
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - uses: ./.github/actions/excel-converter
+      - name: Build and test the TypeScript auditor with real rendering
+        run: |
+          set -euo pipefail
+          uv sync --locked
+          soffice --version
+          cd packages/auditor-ts
+          npm ci --ignore-scripts --registry=https://registry.npmjs.org --replace-registry-host=registry.npmmirror.com
+          # Never publish assertion payloads from customer fixtures.
+          result=0
+          npm test > "$RUNNER_TEMP/auditor.tap" 2>&1 || result=$?
+          grep -E '^# (tests|pass|fail|skipped|todo) [0-9]+$' "$RUNNER_TEMP/auditor.tap" || true
+          if ((result != 0)); then exit "$result"; fi
+          grep -Eq '^# tests [1-9][0-9]*$' "$RUNNER_TEMP/auditor.tap"
+          grep -qx '# skipped 0' "$RUNNER_TEMP/auditor.tap"
+
   # Each package is tested once, from a clean installation of its wheel.
   packages:
+    needs: plan
+    if: ${{ contains(fromJSON(needs.plan.outputs.required), 'packages') }}
     name: Python packages
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -197,6 +268,8 @@ jobs:
         run: python3 -m scripts.ci_suites packages
 
   database:
+    needs: plan
+    if: ${{ contains(fromJSON(needs.plan.outputs.required), 'database') }}
     name: API and schema
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -221,6 +294,8 @@ jobs:
         run: python3 -m scripts.ci_suites database
 
   corpus:
+    needs: plan
+    if: ${{ contains(fromJSON(needs.plan.outputs.required), 'corpus') }}
     name: Corpus / ${{ matrix.ftype }}
     # The longest checks: each half keeps a runner's processors busy, so two runners halve the wait.
     strategy:
@@ -283,6 +358,8 @@ jobs:
           retention-days: 7
 
   integration_contracts:
+    needs: plan
+    if: ${{ contains(fromJSON(needs.plan.outputs.required), 'integration_contracts') }}
     name: Product contracts
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -347,6 +424,8 @@ jobs:
           retention-days: 7
 
   integration:
+    needs: plan
+    if: ${{ contains(fromJSON(needs.plan.outputs.required), 'integration') }}
     name: Product integration
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -493,13 +572,22 @@ jobs:
   ci_gate:
     name: CI Gate
     if: ${{ !cancelled() }}
-    needs: [repository, packages, database, corpus, integration_contracts, integration]
+    needs: [plan, repository, packages, database, corpus, integration_contracts, integration, auditor_ts]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Require every job to succeed
+      - name: Require exactly the selected checks to succeed
         env:
           RESULTS: ${{ toJSON(needs) }}
+          REQUIRED: ${{ needs.plan.outputs.required }}
         run: |
+          set -euo pipefail
           jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<<"$RESULTS"
-          jq -e 'all(.[]; .result == "success")' <<<"$RESULTS" >/dev/null
+          jq -e --argjson required "$REQUIRED" '
+            .plan.result == "success" and .repository.result == "success" and
+            (.plan.outputs.scope | IN("release", "auditor", "web", "full")) and
+            ($required | type == "array" and index("repository") != null) and
+            (($required - keys) == []) and
+            (del(.plan) | to_entries | all(.[]; .key as $job |
+              .value.result == (if $required | index($job) then "success" else "skipped" end)))
+          ' <<<"$RESULTS" >/dev/null

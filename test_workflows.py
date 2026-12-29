@@ -30,14 +30,41 @@ def test_hosted_jobs_use_native_checkout_without_shared_runner_paths():
                     assert "$RUNNER_TEMP/" in step["run"]
 
 
-def test_the_gate_requires_every_job():
+@pytest.mark.parametrize(
+    ("scope", "selected"),
+    [
+        ("release", {"repository"}),
+        ("auditor", {"repository", "auditor_ts"}),
+        ("web", {"repository", "integration", "integration_contracts"}),
+        (
+            "full",
+            {"repository", "packages", "database", "corpus", "integration", "integration_contracts", "auditor_ts"},
+        ),
+    ],
+)
+def test_gate_rejects_unexpected_skips_and_preserves_every_failure(scope, selected):
+    from plan import JOBS
+
     jobs = yaml.safe_load((ROOT / ".github/workflows/tests.yml").read_text())["jobs"]
-    assert set(jobs["ci_gate"]["needs"]) == set(jobs) - {"ci_gate"}
-    (step,) = jobs["ci_gate"]["steps"]
-    for result in ("success", "failure", "cancelled", "skipped"):
-        needs = {name: {"result": "success"} for name in jobs["ci_gate"]["needs"]} | {"database": {"result": result}}
-        run = subprocess.run(["bash", "-e", "-c", step["run"]], env={**os.environ, "RESULTS": json.dumps(needs)}, capture_output=True, text=True)
-        assert (run.returncode == 0) == (result == "success"), run.stdout
+    gate = jobs["ci_gate"]
+    assert set(gate["needs"]) == set(jobs) - {"ci_gate"} == {"plan", *JOBS["full"]}
+    assert set(JOBS[scope]) == selected
+    (step,) = gate["steps"]
+    needs = {key: {"result": "success" if key in selected or key == "plan" else "skipped"} for key in gate["needs"]}
+
+    needs["plan"]["outputs"] = {"scope": scope}
+
+    def accepted(required, results):
+        env = {**os.environ, "REQUIRED": json.dumps(required), "RESULTS": json.dumps(results)}
+        return subprocess.run(["bash", "-e", "-c", step["run"]], env=env, capture_output=True).returncode == 0
+
+    assert accepted(JOBS[scope], needs)
+    assert not accepted(JOBS[scope], needs | {"plan": {"result": "success"}})
+    assert not accepted([], needs)
+    assert not accepted([*selected, "missing"], needs)
+    for key, actual in needs.items():
+        for result in {"success", "failure", "cancelled", "skipped"} - {actual["result"]}:
+            assert not accepted(JOBS[scope], needs | {key: {"result": result}}), (key, result)
 
 
 @pytest.mark.parametrize("status", [0, 1, 124])
@@ -102,3 +129,33 @@ esac
         fields = sent.read_text().splitlines()
         assert f"repos/ppap-agent/ppap/statuses/{sha}" in fields
         assert {"context=CI Gate", f"state={expected}", "target_url=/actions/runs/42"} <= set(fields)
+
+
+def test_protection_keeps_the_event_range_even_when_the_merge_base_advanced(tmp_path):
+    steps = yaml.safe_load((ROOT / ".github/workflows/tests.yml").read_text())["jobs"]["repository"]["steps"]
+    step = next(s for s in steps if s.get("name") == "Restore PPAP commit range")
+    base, head = "a" * 40, "b" * 40
+    env = {**os.environ, "RUNNER_TEMP": str(tmp_path), "BASE_SHA": base, "HEAD_SHA": head, "SOURCE_SHA": "c" * 40}
+    subprocess.run(["bash", "-e", "-c", step["run"]], env=env, check=True)
+    assert json.loads((tmp_path / "range.json").read_text()) == {"before": base, "after": head}
+
+
+@pytest.mark.parametrize(("exit_code", "summary", "passes"), [
+    (0, "# tests 10\n# skipped 0", True),
+    (0, "# tests 10\n# skipped 1", False),
+    (0, "# tests 0\n# skipped 0", False),
+    (1, "# tests 10\n# skipped 0", False),
+    (0, "", False),
+])
+def test_auditor_requires_executed_tests_without_publishing_fixture_text(tmp_path, exit_code, summary, passes):
+    steps = yaml.safe_load((ROOT / ".github/workflows/tests.yml").read_text())["jobs"]["auditor_ts"]["steps"]
+    (tmp_path / "packages/auditor-ts").mkdir(parents=True)
+    for name in ("uv", "soffice", "npm"):
+        tool = tmp_path / name
+        tool.write_text('#!/bin/sh\nif [ "$1" = test ]; then echo fixture-payload; echo "$SUMMARY"; exit "$CODE"; fi\n')
+        tool.chmod(0o755)
+    env = {**os.environ, "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"], "RUNNER_TEMP": str(tmp_path),
+           "SUMMARY": summary, "CODE": str(exit_code)}
+    result = subprocess.run(["bash", "-e", "-c", steps[-1]["run"]], env=env, cwd=tmp_path, capture_output=True)
+    assert (result.returncode == 0) == passes
+    assert b"fixture-payload" not in result.stdout + result.stderr
