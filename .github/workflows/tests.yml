@@ -149,7 +149,12 @@ jobs:
         run: |
           set -euo pipefail
           git show --format= --check HEAD -- . ':!assets' ':!tests/corpus/fixtures'
-          python3 -m unittest discover -s .agents/skills/audit-context/clause-check/tests -v
+          if [[ -f packages/product/tests/test_clause_check.py ]]; then
+            uv run --no-sync python -m pytest -q packages/product/tests/test_clause_check.py
+          else
+            # Source revisions before the product owned the clause tools.
+            python3 -m unittest discover -s .agents/skills/audit-context/clause-check/tests -v
+          fi
           uv run --no-sync python -m scripts.compile_preset_rules --check
       # Generates the tokens, then checks design.md, types, style, unused code and tests together.
       - name: Web checks
