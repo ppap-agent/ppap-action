@@ -150,7 +150,7 @@ def test_protection_keeps_the_event_range_even_when_the_merge_base_advanced(tmp_
 def test_auditor_requires_executed_tests_without_publishing_fixture_text(tmp_path, exit_code, summary, passes):
     steps = yaml.safe_load((ROOT / ".github/workflows/tests.yml").read_text())["jobs"]["auditor_ts"]["steps"]
     (tmp_path / "packages/auditor-ts").mkdir(parents=True)
-    for name in ("uv", "soffice", "npm"):
+    for name in ("uv", "npm"):
         tool = tmp_path / name
         tool.write_text('#!/bin/sh\nif [ "$1" = test ]; then echo fixture-payload; echo "$SUMMARY"; exit "$CODE"; fi\n')
         tool.chmod(0o755)

@@ -234,7 +234,6 @@ jobs:
         run: |
           set -euo pipefail
           uv sync --locked
-          soffice --version
           cd packages/auditor-ts
           npm ci --ignore-scripts --registry=https://registry.npmjs.org --replace-registry-host=registry.npmmirror.com
           # Never publish assertion payloads from customer fixtures.
